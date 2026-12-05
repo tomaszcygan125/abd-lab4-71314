@@ -1,0 +1,63 @@
+name: Test Bazy Danych
+on: [push]
+jobs:
+test-sql:
+runs-on: ubuntu-latest
+timeout-minutes: 5
+services:
+postgres:
+image: postgres:16
+env:
+POSTGRES_USER: student
+POSTGRES_PASSWORD: password
+POSTGRES_DB: test_db
+ports:
+- 5432:5432
+options: >-
+--health-cmd pg_isready
+--health-interval 5s
+--health-timeout 5s
+--health-retries 5
+steps:
+- name: 1. Pobranie plików z repozytorium
+uses: actions/checkout@v4
+- name: 2. Instalacja klienta PostgreSQL
+run: sudo apt-get update && sudo apt-get install -y postgresql-client
+- name: 3. Uruchomienie tabel, wyzwalacza i transakcji
+env:
+PGPASSWORD: password
+run: |
+psql -h localhost -U student -d test_db -v ON_ERROR_STOP=1 -f sql/01_tabele.sql
+psql -h localhost -U student -d test_db -v ON_ERROR_STOP=1 -f sql/02_wyzwalacz.sql
+psql -h localhost -U student -d test_db -v ON_ERROR_STOP=1 -f sql/03_transakcje.sql
+- name: 4. Test blokady podczas przebudowy tabeli
+env:
+PGPASSWORD: password
+run: |
+# SESJA A (Użytkownik): Zmienia dane w tabeli i trzyma otwartą transakcję przez 6 sekund
+psql -h localhost -U student -d test_db -c "
+BEGIN;
+UPDATE konta SET saldo = saldo + 10 WHERE wlasciciel = 'Anna';
+SELECT pg_sleep(6);
+COMMIT;
+" &
+PID_USER=$!
+sleep 1
+# SESJA B (Pipeline): Próbuje przebudować tabelę z pliku sql/04_zmiana_tabeli.sql
+psql -h localhost -U student -d test_db -v ON_ERROR_STOP=1 -f sql/04_zmiana_tabeli.sql &
+PID_PIPELINE=$!
+sleep 1
+# SESJA C (Inny klient): Chce tylko odczytać dane (SELECT)
+psql -h localhost -U student -d test_db -c "SELECT * FROM konta;" &
+PID_SELECT=$!
+sleep 0.5
+# PODGLĄD KTO KOGO BLOKUJE W BAZIE:
+psql -h localhost -U student -d test_db -c "
+SELECT pid, wait_event, pg_blocking_pids(pid) AS blokowany_przez, left(query, 40) AS zapytanie
+FROM pg_stat_activity
+WHERE datname = 'test_db' AND pid <> pg_backend_pid();
+"
+wait $PID_PIPELINE
+WYNIK=$?
+wait $PID_USER $PID_SELECT || true
+exit $WYNIK
